@@ -1,7 +1,6 @@
 package com.hibiscusmc.hmccosmetics.database.types;
 
 import com.hibiscusmc.hmccosmetics.HMCCosmeticsPlugin;
-import com.hibiscusmc.hmccosmetics.database.Database;
 import com.hibiscusmc.hmccosmetics.config.section.DatabaseSettings;
 import com.hibiscusmc.hmccosmetics.util.MessagesUtil;
 import org.bukkit.Bukkit;
@@ -13,7 +12,6 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.Properties;
-import java.util.UUID;
 import java.util.logging.Level;
 
 public class MySQLData extends SQLData {
@@ -58,18 +56,6 @@ public class MySQLData extends SQLData {
             Bukkit.shutdown();
             throw new RuntimeException(e);
         }
-    }
-
-    @Override
-    public void clear(UUID uniqueId) {
-        Database.submitWrite(() -> {
-            try (PreparedStatement preparedSt = preparedStatement("DELETE FROM COSMETICDATABASE WHERE UUID=?;")) {
-                preparedSt.setString(1, uniqueId.toString());
-                preparedSt.executeUpdate();
-            } catch (SQLException e) {
-                e.printStackTrace();
-            }
-        });
     }
 
     private void openConnection() throws SQLException {

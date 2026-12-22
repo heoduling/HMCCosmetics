@@ -14,8 +14,10 @@ import com.ticxo.modelengine.api.entity.data.BukkitEntityData;
 import com.ticxo.modelengine.api.model.ActiveModel;
 import com.ticxo.modelengine.api.model.ModeledEntity;
 import lombok.Getter;
+import me.lojosho.hibiscuscommons.HibiscusCommonsPlugin;
 import me.lojosho.hibiscuscommons.hooks.Hooks;
 import me.lojosho.hibiscuscommons.nms.NMSHandlers;
+import org.bukkit.Bukkit;
 import org.bukkit.Color;
 import org.bukkit.Location;
 import org.bukkit.NamespacedKey;
@@ -112,6 +114,8 @@ public class UserBalloonManager {
     }
 
     public void remove() {
+        if (releaseForServerStop()) return;
+
         // This code is like a brick road, always bumpy.
         // Basically, the balloon viewers ignore people in wardrobe, which well, if your the user in the wardrobe, ain't including you.
         // This manually passes in the viewers for it to destroy, which includes the person in the wardrobe
@@ -137,6 +141,8 @@ public class UserBalloonManager {
 
     /** Track the real balloon entity independently of the player's scheduler and retirement. */
     public CompletableFuture<Void> removeForShutdown() {
+        if (releaseForServerStop()) return CompletableFuture.completedFuture(null);
+
         List<CompletableFuture<Void>> cleanup = new ArrayList<>();
         int pufferfishId = pufferfish.getPufferFishEntityId();
         for (Player viewer : pufferfish.detachViewersForShutdown()) {
@@ -155,6 +161,18 @@ public class UserBalloonManager {
         }));
         cosmeticBalloonType = null;
         return CompletableFuture.allOf(cleanup.toArray(CompletableFuture[]::new));
+    }
+
+    private boolean releaseForServerStop() {
+        if (!HibiscusCommonsPlugin.isOnFolia() || !Bukkit.isStopping()
+            || balloonType == BalloonType.MODELENGINE || modelEntity.isPersistent()) {
+            return false;
+        }
+        // Folia can report ownership on its shutdown thread after unbinding region data.
+        // This non-persistent stand ends with the server and is not written to the world.
+        pufferfish.detachViewersForShutdown();
+        cosmeticBalloonType = null;
+        return true;
     }
 
     private void runModelCleanup(Runnable task) {

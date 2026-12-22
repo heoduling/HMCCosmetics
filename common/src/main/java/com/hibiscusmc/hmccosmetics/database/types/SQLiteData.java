@@ -1,7 +1,6 @@
 package com.hibiscusmc.hmccosmetics.database.types;
 
 import com.hibiscusmc.hmccosmetics.HMCCosmeticsPlugin;
-import com.hibiscusmc.hmccosmetics.database.Database;
 import com.hibiscusmc.hmccosmetics.util.MessagesUtil;
 
 import java.io.File;
@@ -10,7 +9,6 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
-import java.util.UUID;
 import java.util.logging.Level;
 
 public class SQLiteData extends SQLData {
@@ -42,19 +40,6 @@ public class SQLiteData extends SQLData {
         } catch (SQLException e) {
             throw new RuntimeException(e);
         }
-    }
-
-    @Override
-    @SuppressWarnings("resource")
-    public void clear(UUID uniqueId) {
-        Database.submitWrite(() -> {
-            try (PreparedStatement preparedSt = preparedStatement("DELETE FROM COSMETICDATABASE WHERE UUID=?;")){
-                preparedSt.setString(1, uniqueId.toString());
-                preparedSt.executeUpdate();
-            } catch (SQLException e) {
-                e.printStackTrace();
-            }
-        });
     }
 
     @Override

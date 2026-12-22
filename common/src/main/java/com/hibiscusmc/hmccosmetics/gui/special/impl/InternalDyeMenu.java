@@ -5,6 +5,7 @@ import com.hibiscusmc.hmccosmetics.config.Settings;
 import com.hibiscusmc.hmccosmetics.cosmetic.Cosmetic;
 import com.hibiscusmc.hmccosmetics.cosmetic.CosmeticHolder;
 import com.hibiscusmc.hmccosmetics.gui.special.DyeMenu;
+import com.hibiscusmc.hmccosmetics.gui.special.DyeMenuProvider;
 import com.hibiscusmc.hmccosmetics.util.HMCCServerUtils;
 import dev.triumphteam.gui.builder.gui.ChestGuiBuilder;
 import dev.triumphteam.gui.guis.Gui;
@@ -46,7 +47,6 @@ public class InternalDyeMenu implements DyeMenu {
     private final ArrayList<Integer> SECONDARY_COLORS_SLOTS = new ArrayList<>();
 
     private int INPUT_SLOT;
-    private int OUTPUT_SLOT;
 
     private @Nullable ItemStack PRIMARY_COLOR_ITEM = null;
     private @Nullable ItemStack SECONDARY_COLOR_ITEM = null;
@@ -119,14 +119,19 @@ public class InternalDyeMenu implements DyeMenu {
         PRIMARY_COLORS = loadColorsFromConfig(config.node("colors"));
 
         INPUT_SLOT = Settings.getDyeMenuInputSlot();
-        OUTPUT_SLOT = Settings.getDyeMenuOutputSlot();
     }
 
     @Override
     public void openMenu(@NotNull Player viewer, @NotNull CosmeticHolder cosmeticHolder, @NotNull Cosmetic cosmetic) {
+        openMenu(viewer, cosmeticHolder, cosmetic, () -> {});
+    }
+
+    @Override
+    public void openMenu(Player viewer, CosmeticHolder cosmeticHolder, Cosmetic cosmetic, Runnable onEquip) {
+        var confirm = DyeMenuProvider.confirmation(viewer, cosmeticHolder, cosmetic, onEquip);
+        final int outputSlot = Settings.getDyeMenuOutputSlot();
         if (ROWS == 0 || ROWS >= 7) {
             MessagesUtil.sendDebugMessages("Internal Dye Menu formatting is not returning the correct amount of rows (Rows found: " + ROWS + "). Check your internal dye menu config.", Level.WARNING);
-            cosmeticHolder.addCosmetic(cosmetic);
             return;
         }
 
@@ -137,21 +142,21 @@ public class InternalDyeMenu implements DyeMenu {
         });
         gui.setDefaultTopClickAction(event -> {
             event.setCancelled(true);
-            if (event.getSlot() == OUTPUT_SLOT) {
-                gui.close(event.getWhoClicked());
-                ItemStack outputItem = event.getInventory().getItem(OUTPUT_SLOT);
-                Color color = NMSHandlers.getHandler().getUtilHandler().getColor(outputItem);
-                if (color != null) cosmeticHolder.addCosmetic(cosmetic, color);
-                else cosmeticHolder.addCosmetic(cosmetic);
-            }
+            if (event.getSlot() != outputSlot) return;
+            ItemStack output = event.getInventory().getItem(outputSlot);
+            if (output == null || output.getType().isAir()) return;
+            Color color = NMSHandlers.getHandler().getUtilHandler().getColor(output);
+            gui.close(event.getWhoClicked());
+            confirm.accept(color);
         });
 
         final ItemStack dyingItemStack = cosmetic.getItem();
 
         gui.setItem(INPUT_SLOT, new GuiItem(dyingItemStack));
-        gui.setItem(OUTPUT_SLOT, new GuiItem(dyingItemStack));
+        gui.setItem(outputSlot, new GuiItem(dyingItemStack));
 
         AtomicInteger ran = new AtomicInteger(0);
+        var secondarySlots = List.copyOf(SECONDARY_COLORS_SLOTS);
         PRIMARY_COLORS_SLOTS.forEach(i -> {
             ItemStack primaryColorItem = cosmetic.getItem();
             if (PRIMARY_COLOR_ITEM != null) primaryColorItem = PRIMARY_COLOR_ITEM;
@@ -177,11 +182,11 @@ public class InternalDyeMenu implements DyeMenu {
                 cosmeticItem.editMeta(itemMeta -> {
                     //itemMeta.displayName(MiniMessage.miniMessage().deserialize("").decorationIfAbsent(TextDecoration.ITALIC, TextDecoration.State.FALSE));
                 });
-                gui.updateItem(OUTPUT_SLOT, new GuiItem(cosmeticItem));
+                gui.updateItem(outputSlot, new GuiItem(cosmeticItem));
 
                 List<SecondaryColor> secondaryColors = primaryColor.secondaryColors();
                 AtomicInteger secondaryRan = new AtomicInteger(0);
-                SECONDARY_COLORS_SLOTS.forEach(slot -> {
+                secondarySlots.forEach(slot -> {
                     int sRan = secondaryRan.getAndAdd(1);
                     if (sRan >= secondaryColors.size()) {
                         MessagesUtil.sendDebugMessages("There are less secondary colors than slots for primary color " + primaryColor.name + "!", Level.WARNING);
@@ -199,7 +204,7 @@ public class InternalDyeMenu implements DyeMenu {
                     secondaryGuiItem.setAction(secondaryEvent -> {
                         ItemStack secondaryItemStack = dyingItemStack.clone();
                         secondaryItemStack.setItemMeta(ColorBuilder.color(secondaryItemStack.getItemMeta(), secondaryColor.color));
-                        gui.updateItem(OUTPUT_SLOT, new GuiItem(secondaryItemStack));
+                        gui.updateItem(outputSlot, new GuiItem(secondaryItemStack));
                     });
 
                     gui.updateItem(slot, secondaryGuiItem);

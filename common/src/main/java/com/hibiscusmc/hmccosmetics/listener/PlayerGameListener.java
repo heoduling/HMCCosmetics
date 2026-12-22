@@ -6,6 +6,8 @@ import com.hibiscusmc.hmccosmetics.config.WardrobeSettings;
 import com.hibiscusmc.hmccosmetics.cosmetic.Cosmetic;
 import com.hibiscusmc.hmccosmetics.cosmetic.CosmeticSlot;
 import com.hibiscusmc.hmccosmetics.cosmetic.types.CosmeticBackpackType;
+import com.hibiscusmc.hmccosmetics.cosmetic.types.CosmeticArmorType;
+import me.lojosho.hibiscuscommons.HibiscusCommonsPlugin;
 import com.hibiscusmc.hmccosmetics.cosmetic.types.CosmeticBalloonType;
 import com.hibiscusmc.hmccosmetics.gui.Menu;
 import com.hibiscusmc.hmccosmetics.user.CosmeticUser;
@@ -74,9 +76,7 @@ public class PlayerGameListener implements Listener {
         CosmeticSlot cosmeticSlot = HMCCInventoryUtils.BukkitCosmeticSlot(slot);
         if (cosmeticSlot == null) return;
         if (!user.hasCosmeticInSlot(cosmeticSlot)) return;
-        HMCCScheduler.runEntityLater(event.getWhoClicked(), () -> {
-            user.updateCosmetic(cosmeticSlot);
-        }, 1);
+        if (event.getWhoClicked() instanceof Player player) user.scheduleClickRefresh(player, cosmeticSlot);
         MessagesUtil.sendDebugMessages("Event fired, updated cosmetic " + cosmeticSlot);
     }
 
@@ -213,6 +213,13 @@ public class PlayerGameListener implements Listener {
         return pose.equals(Pose.SLEEPING) || pose.equals(Pose.SWIMMING) || pose.equals(Pose.FALL_FLYING) || pose.equals(Pose.SPIN_ATTACK);
     }
 
+    static boolean usesNativeHelmetChange(CosmeticUser user) {
+        if (user.getClass() != CosmeticUser.class || !HibiscusCommonsPlugin.isOnPaper()
+                || !Settings.getSlotOption(EquipmentSlot.HEAD).isRequireEmpty()) return false;
+        Cosmetic helmet = user.getCosmetic(CosmeticSlot.HELMET);
+        return helmet != null && helmet.getClass() == CosmeticArmorType.class;
+    }
+
     @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)
     public void onPlayerArmorDamage(PlayerItemDamageEvent event) {
         MessagesUtil.sendDebugMessages("PlayerItemDamageEvent");
@@ -240,6 +247,9 @@ public class PlayerGameListener implements Listener {
 
         HMCCScheduler.runEntityLater(event.getPlayer(), () -> {
             if (CosmeticUsers.getUser(event.getPlayer()) != user) return;
+            // For an empty-only helmet, Paper's armor change has already restored the cosmetic on break.
+            if (cosmeticSlot == CosmeticSlot.HELMET && usesNativeHelmetChange(user)
+                    && event.getPlayer().getInventory().getItem(EquipmentSlot.HEAD).getType().isAir()) return;
             MessagesUtil.sendDebugMessages("PlayerItemDamageEvent UpdateCosmetic " + cosmeticSlot);
             user.updateCosmetic(cosmeticSlot);
         }, 2);
@@ -259,7 +269,7 @@ public class PlayerGameListener implements Listener {
         }
         // Really need to look into optimization of this
         HMCCScheduler.runEntityLater(event.getPlayer(), () -> {
-            if (user.getEntity() == null) return; // Player has likely logged off
+            if (event.isCancelled() || CosmeticUsers.getUser(event.getPlayer()) != user || user.getEntity() == null) return;
             user.updateCosmetic(CosmeticSlot.OFFHAND);
             List<Player> viewers = HMCCPacketManager.getViewers(user.getEntity().getLocation());
             if (viewers.isEmpty()) return;

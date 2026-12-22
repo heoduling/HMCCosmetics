@@ -6,17 +6,22 @@ import com.hibiscusmc.hmccosmetics.database.types.Data;
 import com.hibiscusmc.hmccosmetics.database.types.MySQLData;
 import com.hibiscusmc.hmccosmetics.database.types.NoneData;
 import com.hibiscusmc.hmccosmetics.database.types.SQLiteData;
+import com.hibiscusmc.hmccosmetics.database.types.SQLData;
 import com.hibiscusmc.hmccosmetics.user.CosmeticUser;
 import com.hibiscusmc.hmccosmetics.user.CosmeticUsers;
 import com.hibiscusmc.hmccosmetics.util.MessagesUtil;
 import com.hibiscusmc.hmccosmetics.util.ShutdownHandoff;
 import lombok.Getter;
+import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.HashSet;
-import java.util.Set;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.logging.Level;
 
 public class Database {
@@ -26,7 +31,8 @@ public class Database {
     private static final MySQLData MYSQL_DATA = new MySQLData();
     private static final SQLiteData SQLITE_DATA = new SQLiteData();
     private static final NoneData NONE_DATA = new NoneData();
-    private static final Set<CompletableFuture<?>> pendingOperations = new HashSet<>();
+    private static final Map<CompletableFuture<?>, String> pendingOperations = new HashMap<>();
+    private static final Map<String, CompletableFuture<Void>> accountWrites = new HashMap<>();
     private static CompletableFuture<Void> lastWrite = CompletableFuture.completedFuture(null);
     private static CompletableFuture<Void> priorHandoff = CompletableFuture.completedFuture(null);
     private static CompletableFuture<Void> closeFuture = new CompletableFuture<>();
@@ -40,6 +46,7 @@ public class Database {
             closing = false;
             closed = false;
             pendingOperations.clear();
+            accountWrites.clear();
             lastWrite = CompletableFuture.completedFuture(null);
             priorHandoff = prior;
             closeFuture = new CompletableFuture<>();
@@ -80,14 +87,16 @@ public class Database {
 
     public static synchronized CompletableFuture<UserData> get(UUID uniqueId) {
         if (closing) return CompletableFuture.failedFuture(new IllegalStateException("Cosmetic database is closing"));
-        CompletableFuture<UserData> read = priorHandoff.thenCompose(ignored -> {
+        // Writes already wait for the previous instance. Do not stall unrelated logins.
+        CompletableFuture<Void> ready = accountWrites.getOrDefault(uniqueId.toString(), priorHandoff);
+        CompletableFuture<UserData> read = ready.thenCompose(ignored -> {
             synchronized (Database.class) {
                 if (closing) return CompletableFuture.failedFuture(
-                    new IllegalStateException("Cosmetic database closed before prior hot-reload handoff"));
+                    new IllegalStateException("Cosmetic database closed before login read"));
                 return data.get(uniqueId);
             }
         });
-        pendingOperations.add(read);
+        pendingOperations.put(read, "read " + uniqueId);
         read.whenComplete((result, error) -> {
             synchronized (Database.class) {
                 pendingOperations.remove(read);
@@ -98,30 +107,48 @@ public class Database {
     }
 
     /** Keep writes alive across plugin disable and close the connection after the last one. */
-    public static synchronized CompletableFuture<Void> submitWrite(Runnable write) {
+    public static CompletableFuture<Void> submitWrite(Runnable write) {
+        return submitWrite("custom", write);
+    }
+
+    public static synchronized CompletableFuture<Void> submitWrite(String account, Runnable write) {
         if (closing) {
             IllegalStateException error = new IllegalStateException("Cosmetic database is closing");
-            HMCCosmeticsPlugin.getInstance().getLogger().log(Level.WARNING, "Rejected cosmetic database write", error);
+            HMCCosmeticsPlugin.getInstance().getLogger().log(Level.SEVERE, "Rejected cosmetic database write for " + account, error);
             return CompletableFuture.failedFuture(error);
         }
         CompletableFuture<Void> result = lastWrite.handle((ignored, error) -> null)
             .thenCompose(ignored -> priorHandoff).thenRunAsync(write);
         lastWrite = result;
-        pendingOperations.add(result);
+        if (!"custom".equals(account)) accountWrites.put(account, result);
+        pendingOperations.put(result, "write " + account);
         result.whenComplete((ignored, error) -> {
+            if (error != null) HMCCosmeticsPlugin.getInstance().getLogger().log(Level.SEVERE,
+                "Unable to save cosmetic database data for " + account, error);
             synchronized (Database.class) {
                 if (error != null && writeFailure == null) writeFailure = error;
+                // Keep failed writes visible until superseded. Never clear a newer save.
+                if (error == null) accountWrites.remove(account, result);
                 pendingOperations.remove(result);
                 closeIfIdle();
             }
-            if (error != null) HMCCosmeticsPlugin.getInstance().getLogger().log(Level.SEVERE,
-                "Unable to save cosmetic database data", error);
         });
         return result;
     }
 
     public static void clearData(UUID uniqueId) {
-        data.clear(uniqueId);
+        clearOffline(uniqueId);
+    }
+
+    /** Check and enqueue under the same lock used to admit a new login read. */
+    public static synchronized CompletableFuture<Boolean> clearOffline(UUID uniqueId) {
+        if (Bukkit.getPlayer(uniqueId) != null || CosmeticUsers.getUser(uniqueId) != null) {
+            return CompletableFuture.completedFuture(false);
+        }
+        if (!(data instanceof SQLData sql)) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Cosmetic storage is disabled"));
+        }
+        return sql.clearAsync(uniqueId).thenApply(ignored -> true);
     }
 
     public static synchronized CompletableFuture<Void> close() {
@@ -130,18 +157,39 @@ public class Database {
         return closeFuture;
     }
 
+    // Called only during server stop, outside the database monitor. Never wait for player cleanup.
+    public static void awaitShutdown(CompletableFuture<Void> completion) {
+        var logger = HMCCosmeticsPlugin.getInstance().getLogger();
+        try {
+            completion.get(30, TimeUnit.SECONDS);
+            logger.info("Cosmetic database writes finished and connection closed.");
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            logger.log(Level.SEVERE, "Cosmetic database shutdown interrupted. " + pendingSummary(), ex);
+        } catch (TimeoutException | ExecutionException ex) {
+            logger.log(Level.SEVERE, "Cosmetic database shutdown failed. " + pendingSummary(), ex);
+        }
+    }
+
+    private static synchronized String pendingSummary() {
+        return "Pending operations: " + pendingOperations.size() + " " + pendingOperations.values();
+    }
+
     private static void closeIfIdle() {
         if (closing && !closed && pendingOperations.isEmpty()) {
             closed = true;
-            Throwable failure = writeFailure;
-            try {
-                if (data != null) data.close();
-            } catch (Throwable ex) {
-                if (failure == null) failure = ex;
-                else failure.addSuppressed(ex);
-            }
-            if (failure == null) closeFuture.complete(null);
-            else closeFuture.completeExceptionally(failure);
+            // JDBC close can block. Keep it outside the monitor and within the shutdown deadline.
+            Data retiring = data;
+            Throwable failedWrite = writeFailure;
+            CompletableFuture<Void> completion = closeFuture;
+            CompletableFuture.runAsync(() -> {
+                if (retiring != null) retiring.close();
+            }).whenComplete((ignored, error) -> {
+                if (failedWrite != null && error != null) failedWrite.addSuppressed(error);
+                Throwable failure = failedWrite != null ? failedWrite : error;
+                if (failure == null) completion.complete(null);
+                else completion.completeExceptionally(failure);
+            });
         }
     }
 }

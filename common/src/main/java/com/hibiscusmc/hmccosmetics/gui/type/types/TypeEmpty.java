@@ -32,27 +32,7 @@ public class TypeEmpty extends Type {
 
         // We have to encase it in try catch for configurate serialization
         try {
-            // This gets the actions with the item. We can add more, such as with the Cosmetic type, an equip and unequip action set.
-            // We add that to a List of Strings, before running those actions through the server. This is not the area where we deal
-            // with actions, merely what should be done for each item.
-            if (!actionConfig.node("any").virtual()) actionStrings.addAll(actionConfig.node("any").getList(String.class));
-
-            if (clickType != null) {
-                if (clickType.isLeftClick()) {
-                    if (!actionConfig.node("left-click").virtual()) actionStrings.addAll(actionConfig.node("left-click").getList(String.class));
-                }
-                if (clickType.isRightClick()) {
-                    if (!actionConfig.node("right-click").virtual()) actionStrings.addAll(actionConfig.node("right-click").getList(String.class));
-                }
-                if (clickType.equals(ClickType.SHIFT_LEFT)) {
-                    if (!actionConfig.node("shift-left-click").virtual()) actionStrings.addAll(actionConfig.node("shift-left-click").getList(String.class));
-                }
-                if (clickType.equals(ClickType.SHIFT_RIGHT)) {
-                    if (!actionConfig.node("shift-right-click").virtual()) actionStrings.addAll(actionConfig.node("shift-right-click").getList(String.class));
-                }
-            }
-
-            // We run the actions once we got the raw strings from the config.
+            Actions.collectClickActions(actionConfig, clickType, actionStrings);
             Actions.runActions(viewer, cosmeticHolder, actionStrings);
         } catch (SerializationException e) {
             throw new RuntimeException(e);

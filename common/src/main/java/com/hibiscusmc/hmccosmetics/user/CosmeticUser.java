@@ -9,6 +9,7 @@ import com.hibiscusmc.hmccosmetics.config.Settings;
 import com.hibiscusmc.hmccosmetics.config.WardrobeSettings;
 import com.hibiscusmc.hmccosmetics.config.section.Wardrobe;
 import com.hibiscusmc.hmccosmetics.cosmetic.Cosmetic;
+import com.hibiscusmc.hmccosmetics.cosmetic.Cosmetics;
 import com.hibiscusmc.hmccosmetics.cosmetic.CosmeticHolder;
 import com.hibiscusmc.hmccosmetics.cosmetic.CosmeticSlot;
 import com.hibiscusmc.hmccosmetics.cosmetic.behavior.CosmeticMovementBehavior;
@@ -36,6 +37,7 @@ import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
 import org.bukkit.Bukkit;
 import org.bukkit.Color;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.entity.Entity;
@@ -56,6 +58,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 
@@ -66,10 +69,47 @@ public class CosmeticUser implements CosmeticHolder {
     private final UUID uniqueId;
     @Getter
     private volatile int entityId = -1;
-    private HMCCScheduler.TaskHandle tickTask;
+    private volatile HMCCScheduler.TaskHandle tickTask;
     private volatile boolean destroyed;
     private CompletableFuture<Void> shutdownCleanup = CompletableFuture.completedFuture(null);
+    // Temporarily unresolved database entries never participate in rendering.
+    private final Map<CosmeticSlot, UserData.PendingCosmetic> pendingCosmetics = new ConcurrentHashMap<>();
+
+    @ApiStatus.Internal
+    public Map<CosmeticSlot, UserData.PendingCosmetic> getPendingCosmetics() {
+        return Map.copyOf(pendingCosmetics);
+    }
+
+    @ApiStatus.Internal
+    public void clearPendingCosmetics() {
+        pendingCosmetics.clear();
+    }
+
     private final Map<CosmeticSlot, Cosmetic> playerCosmetics = new ConcurrentHashMap<>();
+    // Owner thread only. A listener can replace a slot with the very same cosmetic and a new dye.
+    private long equipmentRevision;
+    private volatile long helmetRemovalRevision;
+    private volatile long offhandRemovalRevision;
+    private int handSwapTick = -2;
+    private final Map<CosmeticSlot, Long> slotRevisions = new HashMap<>();
+    // Owner-thread state only. Each virtual call consumes its own result before firing events.
+    private static final class EquipmentCall {
+        final CosmeticSlot slot;
+        final boolean removing;
+        Cosmetic requested;
+        Cosmetic equipped;
+        long revision;
+        boolean removed;
+        boolean refreshed;
+
+        EquipmentCall(CosmeticSlot slot, boolean removing) {
+            this.slot = slot;
+            this.removing = removing;
+        }
+    }
+    private EquipmentCall pendingCall;
+    private Set<CosmeticSlot> changedArmor;
+
     // At most six detached items, prepared on the wearer owner thread. Never expose stored items.
     private final Map<EquipmentSlot, EquipmentDisplay> equipmentDisplays = new ConcurrentHashMap<>();
     private record EquipmentDisplay(Cosmetic cosmetic, ItemStack item, boolean requireEmpty) {}
@@ -117,9 +157,13 @@ public class CosmeticUser implements CosmeticHolder {
      */
     public CosmeticUser initialize(final @Nullable UserData userData) {
         if(userData != null) {
+            pendingCosmetics.putAll(userData.getPending());
+            // Restore the player's choices before equipping can spawn or cache visible cosmetics.
+            for (HiddenReason reason : userData.getHiddenReasons()) silentlyAddHideFlag(reason);
             // CosmeticSlot -> Entry<Cosmetic, Integer>
             for(final Map.Entry<CosmeticSlot, Map.Entry<Cosmetic, Integer>> entry : userData.getCosmetics().entrySet()) {
                 final Cosmetic cosmetic = entry.getValue().getKey();
+                if (!matchesSavedSlot(entry.getKey(), cosmetic)) continue;
                 final Integer colorRGBInt = entry.getValue().getValue();
 
                 if (!this.canApplyCosmetic(cosmetic)) {
@@ -132,6 +176,7 @@ public class CosmeticUser implements CosmeticHolder {
 
                 this.addCosmetic(cosmetic, color);
             }
+            restorePendingCosmetics(() -> true);
             this.applyHiddenState(userData.getHiddenReasons());
         }
 
@@ -160,13 +205,6 @@ public class CosmeticUser implements CosmeticHolder {
      * This is used to help hooking plugins apply custom logic to the user.
      */
     protected void applyHiddenState(@NotNull List<HiddenReason> hiddenReasons) {
-        if(!hiddenReason.isEmpty()) {
-            for(final HiddenReason reason : this.hiddenReason) {
-                this.silentlyAddHideFlag(reason);
-            }
-            return;
-        }
-
         Player bukkitPlayer = getPlayer();
         if (bukkitPlayer != null && Settings.isDisabledGamemodesEnabled() && Settings.getDisabledGamemodes().contains(bukkitPlayer.getGameMode().toString())) {
             MessagesUtil.sendDebugMessages("Hiding cosmetics due to gamemode");
@@ -299,21 +337,139 @@ public class CosmeticUser implements CosmeticHolder {
 
     @Override
     public void addCosmetic(@NotNull Cosmetic cosmetic, @Nullable Color color) {
-        // API
+        EquipmentCall call = pendingCall;
+        pendingCall = null;
+        boolean matches = call != null && !call.removing && call.slot == cosmetic.getSlot()
+                && (call.requested == null || call.requested == cosmetic);
+        boolean outer = changedArmor == null;
+        if (outer) changedArmor = new LinkedHashSet<>();
+        try {
+            Cosmetic result = equip(cosmetic, color);
+            if (matches && result != null) {
+                call.equipped = result;
+                call.revision = slotRevisions.getOrDefault(result.getSlot(), 0L);
+            }
+        } finally {
+            try {
+                if (outer) finishArmorChanges(matches ? call : null);
+            } finally {
+                // An override may do unrelated work before delegating to the requested slot.
+                if (!matches) pendingCall = call;
+            }
+        }
+    }
+
+    /** Keep the public virtual entry point for custom providers, even when a command needs the result. */
+    @ApiStatus.Internal
+    public @Nullable Cosmetic tryEquipCosmetic(@NotNull Cosmetic cosmetic, @Nullable Color color) {
+        return dispatchEquip(cosmetic.getSlot(), cosmetic, () -> addCosmetic(cosmetic, color)).equipped;
+    }
+
+    /** The menu retains its fallback refresh unless this very slot was already dispatched. */
+    @ApiStatus.Internal
+    public boolean equipFromMenu(@NotNull CosmeticSlot slot, @NotNull Runnable action) {
+        return dispatchEquip(slot, null, action).refreshed;
+    }
+
+    @ApiStatus.Internal
+    public record MenuResult(boolean applied, boolean refreshed) {}
+
+    @ApiStatus.Internal
+    public MenuResult applyFromMenu(Cosmetic target, Runnable action) {
+        EquipmentCall call = dispatchEquip(target.getSlot(), target, action);
+        return new MenuResult(call.equipped == target, call.refreshed);
+    }
+
+    @ApiStatus.Internal
+    public boolean removeFromMenu(Cosmetic target) {
+        if (getCosmetic(target.getSlot()) != target) return false;
+        return dispatchRemove(target.getSlot(), () -> removeCosmeticSlot(target));
+    }
+
+    private EquipmentCall dispatchEquip(CosmeticSlot slot, Cosmetic requested, Runnable action) {
+        EquipmentCall previous = pendingCall;
+        EquipmentCall call = new EquipmentCall(slot, false);
+        call.requested = requested;
+        boolean outer = changedArmor == null;
+        if (outer) changedArmor = new LinkedHashSet<>();
+        pendingCall = call;
+        try {
+            action.run();
+        } finally {
+            pendingCall = null;
+            try {
+                if (outer) finishArmorChanges(call);
+            } finally {
+                pendingCall = previous;
+            }
+        }
+        Cosmetic result = call.equipped;
+        if (result != null && (getCosmetic(result.getSlot()) != result
+                || slotRevisions.getOrDefault(result.getSlot(), 0L) != call.revision)) {
+            call.equipped = null;
+        }
+        return call;
+    }
+
+    private boolean removeForReplacement(CosmeticSlot slot) {
+        return dispatchRemove(slot, () -> removeCosmeticSlot(slot));
+    }
+
+    private boolean dispatchRemove(CosmeticSlot slot, Runnable action) {
+        EquipmentCall previous = pendingCall;
+        EquipmentCall call = new EquipmentCall(slot, true);
+        pendingCall = call;
+        try {
+            action.run();
+            return call.removed && !playerCosmetics.containsKey(slot);
+        } finally {
+            pendingCall = previous;
+        }
+    }
+
+    private void finishArmorChanges(EquipmentCall call) {
+        Set<CosmeticSlot> slots = changedArmor;
+        changedArmor = null;
+        // Login initialization publishes the session and refreshes it separately.
+        if (slots.isEmpty() || destroyed || CosmeticUsers.getUser(uniqueId) != this) return;
+        Player player = getPlayer();
+        if (player == null) return;
+        if (!HMCCScheduler.ownsEntity(player)) {
+            HMCCScheduler.runEntity(player, () -> {
+                if (!destroyed && getPlayer() == player && CosmeticUsers.getUser(uniqueId) == this)
+                    refreshArmorSlots(slots, null);
+            });
+        } else {
+            refreshArmorSlots(slots, call);
+        }
+    }
+
+    private void refreshArmorSlots(Set<CosmeticSlot> slots, EquipmentCall call) {
+        for (CosmeticSlot slot : slots) {
+            if (getCosmetic(slot) instanceof CosmeticArmorType) {
+                boolean updated = updateCosmetic(slot);
+                if (call != null && slot == call.slot) call.refreshed = updated;
+            } else removeArmor(slot);
+        }
+    }
+
+    private @Nullable Cosmetic equip(Cosmetic cosmetic, Color color) {
+        long before = equipmentRevision;
         PlayerCosmeticEquipEvent event = new PlayerCosmeticEquipEvent(this, cosmetic);
         Bukkit.getPluginManager().callEvent(event);
-        if (event.isCancelled()) {
-            return;
-        }
+        if (event.isCancelled()) return null;
         cosmetic = event.getCosmetic();
-        // Internal
-        if (playerCosmetics.containsKey(cosmetic.getSlot())) {
-            removeCosmeticSlot(cosmetic.getSlot());
-        }
+        CosmeticSlot slot = cosmetic.getSlot();
+        if (slotRevisions.getOrDefault(slot, 0L) > before) return null;
+        if (playerCosmetics.containsKey(slot) && !removeForReplacement(slot)) return null;
 
-        playerCosmetics.put(cosmetic.getSlot(), cosmetic);
+        playerCosmetics.put(slot, cosmetic);
+        long equipped = ++equipmentRevision;
+        slotRevisions.put(slot, equipped);
+        pendingCosmetics.remove(cosmetic.getSlot());
         if (color != null) colors.put(cosmetic.getSlot(), color);
         if (cosmetic instanceof CosmeticArmorType armorType) {
+            changedArmor.add(slot);
             cacheEquipmentDisplay(armorType, armorType.getItem(this));
         }
         MessagesUtil.sendDebugMessages("addPlayerCosmetic[id=" + cosmetic.getId() + "]");
@@ -331,6 +487,7 @@ public class CosmeticUser implements CosmeticHolder {
         // API
         PlayerCosmeticPostEquipEvent postEquipEvent = new PlayerCosmeticPostEquipEvent(this, cosmetic);
         Bukkit.getPluginManager().callEvent(postEquipEvent);
+        return slotRevisions.get(slot) == equipped && getCosmetic(slot) == cosmetic ? cosmetic : null;
     }
 
     /**
@@ -351,12 +508,27 @@ public class CosmeticUser implements CosmeticHolder {
 
     @Override
     public void removeCosmeticSlot(@NotNull CosmeticSlot slot) {
+        EquipmentCall call = pendingCall;
+        pendingCall = null;
+        boolean matches = call != null && call.removing && call.slot == slot;
+        try {
+            boolean removed = tryRemoveCosmetic(slot);
+            if (matches) call.removed = removed;
+        } finally {
+            if (!matches) pendingCall = call;
+        }
+    }
+
+    private boolean tryRemoveCosmetic(CosmeticSlot slot) {
+        if (!playerCosmetics.containsKey(slot)) {
+            return pendingCosmetics.remove(slot) != null;
+        }
+        long before = equipmentRevision;
         // API
         PlayerCosmeticRemoveEvent event = new PlayerCosmeticRemoveEvent(this, getCosmetic(slot));
         Bukkit.getPluginManager().callEvent(event);
-        if (event.isCancelled()) {
-            return;
-        }
+        if (event.isCancelled() || getCosmetic(slot) != event.getCosmetic()
+                || slotRevisions.getOrDefault(slot, 0L) > before) return false;
         // Internal
         if (slot == CosmeticSlot.BACKPACK) {
             despawnBackpack();
@@ -366,10 +538,14 @@ public class CosmeticUser implements CosmeticHolder {
         }
         colors.remove(slot);
         playerCosmetics.remove(slot);
+        long removed = ++equipmentRevision;
+        slotRevisions.put(slot, removed);
         clearEquipmentNameFormats();
         EquipmentSlot equipmentSlot = HMCCInventoryUtils.getEquipmentSlot(slot);
         if (equipmentSlot != null) equipmentDisplays.remove(equipmentSlot);
-        removeArmor(slot);
+        if (changedArmor == null) removeArmor(slot);
+        else if (equipmentSlot != null) changedArmor.add(slot);
+        return slotRevisions.get(slot) == removed && !playerCosmetics.containsKey(slot);
     }
 
     @Override
@@ -379,6 +555,85 @@ public class CosmeticUser implements CosmeticHolder {
 
     public @NotNull Set<CosmeticSlot> getSlotsWithCosmetics() {
         return Set.copyOf(playerCosmetics.keySet());
+    }
+
+    /** Reloading settings does not restart the task belonging to this session. */
+    @ApiStatus.Internal
+    public boolean needsTrackedHelmet() {
+        return tickTask == null && !destroyed && equipmentDisplays.containsKey(EquipmentSlot.HEAD);
+    }
+
+    @ApiStatus.Internal
+    public boolean needsTrackedEquipment() {
+        return tickTask == null && !destroyed && !equipmentDisplays.isEmpty();
+    }
+
+    @ApiStatus.Internal
+    public void scheduleClickRefresh(Player player, CosmeticSlot slot) {
+        // The packet listener can run off-region. Only read inventory in the owner's callback.
+        long before = slot == CosmeticSlot.OFFHAND ? offhandRemovalRevision : helmetRemovalRevision;
+        HMCCScheduler.runEntityLater(player, () -> {
+            if (CosmeticUsers.getUser(player) != this) return;
+            if (slot == CosmeticSlot.HELMET && before != helmetRemovalRevision
+                    && player.getInventory().getItem(EquipmentSlot.HEAD).getType().isAir()) return;
+            if (slot == CosmeticSlot.OFFHAND && before != offhandRemovalRevision
+                    && player.getInventory().getItem(EquipmentSlot.OFF_HAND).getType().isAir()) return;
+            updateCosmetic(slot);
+        }, 1);
+    }
+
+    @ApiStatus.Internal
+    public void noteHandSwap(Player owner) {
+        handSwapTick = owner.getTicksLived();
+    }
+
+    @ApiStatus.Internal
+    public boolean isRecentHandSwap(Player owner) {
+        int elapsed = owner.getTicksLived() - handSwapTick;
+        return elapsed == 0 || elapsed == 1;
+    }
+
+    private CosmeticArmorType offhandDisplay(Player owner) {
+        if (destroyed || isHidden() || isInWardrobe() || getPlayer() != owner
+                || (changedArmor != null && changedArmor.contains(CosmeticSlot.OFFHAND))) return null;
+        Cosmetic cosmetic = getCosmetic(CosmeticSlot.OFFHAND);
+        return cosmetic != null && cosmetic.getClass() == CosmeticArmorType.class ? (CosmeticArmorType) cosmetic : null;
+    }
+
+    @ApiStatus.Internal
+    public void onOffhandOccupied(Player owner, ItemStack actual) {
+        if (Settings.getSlotOption(EquipmentSlot.OFF_HAND).isRequireEmpty()) return;
+        CosmeticArmorType cosmetic = offhandDisplay(owner);
+        if (cosmetic == null || !owner.getInventory().getItemInOffHand().equals(actual)) return;
+        // The server is about to broadcast this change. Only replace the observer snapshot.
+        ItemStack item = cosmetic.getItem(this);
+        if (getCosmetic(CosmeticSlot.OFFHAND) == cosmetic) cacheEquipmentDisplay(cosmetic, item);
+    }
+
+    @ApiStatus.Internal
+    public void onOffhandEmptied(Player owner) {
+        CosmeticArmorType cosmetic = offhandDisplay(owner);
+        if (cosmetic == null || !owner.getInventory().getItemInOffHand().getType().isAir()) return;
+        // Rebuild even an existing snapshot: its lore may still describe the consumed item.
+        EquipmentDisplay before = equipmentDisplays.get(EquipmentSlot.OFF_HAND);
+        cosmetic.dispatchUpdate(this, owner);
+        EquipmentDisplay after = equipmentDisplays.get(EquipmentSlot.OFF_HAND);
+        if (after != null && after != before && after.cosmetic() == cosmetic
+                && getCosmetic(CosmeticSlot.OFFHAND) == cosmetic) offhandRemovalRevision++;
+    }
+
+    @ApiStatus.Internal
+    public void onHelmetRemoved(Player owner) {
+        Cosmetic helmet = getCosmetic(CosmeticSlot.HELMET);
+        if (helmet == null) return;
+        if (helmet.getClass() != CosmeticArmorType.class) {
+            updateCosmetic(CosmeticSlot.HELMET);
+            return;
+        }
+        if (changedArmor != null && changedArmor.contains(CosmeticSlot.HELMET)) return;
+        // Paper broadcasts the change to trackers immediately after this event.
+        ((CosmeticArmorType) helmet).dispatchUpdate(this, owner);
+        helmetRemovalRevision++;
     }
 
     @Override
@@ -394,6 +649,8 @@ public class CosmeticUser implements CosmeticHolder {
             return false;
         }
 
+        // An API listener may also request a refresh while a replacement is still in progress.
+        if (changedArmor != null && changedArmor.contains(slot)) return true;
         behavior.dispatchUpdate(this);
         return true;
     }
@@ -418,7 +675,87 @@ public class CosmeticUser implements CosmeticHolder {
         return updateCosmetic(cosmetic.getSlot());
     }
 
+    // A changed definition is not permission to migrate an item over another saved slot.
+    private boolean matchesSavedSlot(CosmeticSlot slot, Cosmetic cosmetic) {
+        if (cosmetic.getSlot() == slot) return true;
+        HMCCosmeticsPlugin.getInstance().getLogger().warning("Skipping cosmetic " + cosmetic.getId()
+                + " for " + uniqueId + " because its slot changed from " + slot + " to " + cosmetic.getSlot());
+        return false;
+    }
+
+    private boolean restorePendingCosmetics(BooleanSupplier current) {
+        boolean changed = false;
+        for (var entry : pendingCosmetics.entrySet()) {
+            CosmeticSlot slot = entry.getKey();
+            var pending = entry.getValue();
+            Cosmetic next = Cosmetics.getCosmetic(pending.id());
+            if (!current.getAsBoolean() || destroyed) return changed;
+            if (next == null && !Cosmetics.isDefinitionRemoved(pending.id())) continue;
+            if (next == null || !matchesSavedSlot(slot, next) || hasCosmeticInSlot(slot)) {
+                pendingCosmetics.remove(slot, pending);
+                continue;
+            }
+            if (!canEquipCosmetic(next, true) || !canApplyCosmetic(next)) continue;
+            if (!current.getAsBoolean() || pendingCosmetics.get(slot) != pending) continue;
+            addCosmetic(next, pending.color() == -1 ? null : Color.fromRGB(pending.color()));
+            changed |= getCosmetic(slot) == next;
+        }
+        return changed;
+    }
+
+    @ApiStatus.Internal
+    public void refreshArmorDefinitions(BooleanSupplier current) {
+        if (destroyed) return;
+        Player player = getPlayer();
+        if (player == null) return;
+        Runnable refresh = () -> {
+            if (!current.getAsBoolean() || destroyed || !player.isOnline()
+                    || getPlayer() != player || CosmeticUsers.getUser(player) != this) return;
+            if (!reconcileEnvironment(player, current, true)) return;
+            if (getClass() != CosmeticUser.class || (playerCosmetics.isEmpty() && pendingCosmetics.isEmpty())) {
+                reconcileEnvironment(player, current, false);
+                return;
+            }
+            boolean changed = restorePendingCosmetics(current);
+            for (Cosmetic old : List.copyOf(playerCosmetics.values())) {
+                if (old.getClass() != CosmeticArmorType.class || !((CosmeticArmorType) old).isConfigured()) continue;
+                CosmeticSlot slot = old.getSlot();
+                Cosmetic next = Cosmetics.getCosmetic(old.getId());
+                if (!current.getAsBoolean() || destroyed) return;
+                if (playerCosmetics.get(slot) != old) continue;
+                if (next == old) {
+                    // A retained definition may still have a new require-empty rule.
+                    EquipmentSlot equipmentSlot = ((CosmeticArmorType) old).getEquipSlot();
+                    EquipmentDisplay display = equipmentDisplays.get(equipmentSlot);
+                    changed |= display == null || display.requireEmpty() != Settings.getSlotOption(equipmentSlot).isRequireEmpty();
+                    continue;
+                }
+                if (next == null || !matchesSavedSlot(slot, next)) {
+                    removeCosmeticSlot(slot);
+                    changed |= !hasCosmeticInSlot(slot);
+                } else if (next.getClass() == CosmeticArmorType.class && playerCosmetics.replace(slot, old, next)) {
+                    // Visible slots consume the previous snapshot in the batched refresh below.
+                    if (isHidden() || isInWardrobe()) equipmentDisplays.remove(((CosmeticArmorType) old).getEquipSlot());
+                    changed = true;
+                }
+            }
+            // Rebind while still hidden. Revealing the last reason already sends the final equipment.
+            boolean hiddenBeforeRelease = isHidden();
+            if (!current.getAsBoolean() || destroyed || !reconcileEnvironment(player, current, false)) return;
+            if (changed && !isHidden() && !isInWardrobe()) {
+                if (!hiddenBeforeRelease) updateCosmetic(true, false);
+                player.updateInventory();
+            }
+        };
+        if (HMCCScheduler.ownsEntity(player)) refresh.run();
+        else HMCCScheduler.runEntity(player, refresh);
+    }
+
     public void updateCosmetic() {
+        updateCosmetic(false, false);
+    }
+
+    private void updateCosmetic(boolean armorOnly, boolean prepareOnly) {
         MessagesUtil.sendDebugMessages("updateCosmetic (All) - start");
         final HashMap<EquipmentSlot, ItemStack> items = new HashMap<>();
 
@@ -429,30 +766,44 @@ public class CosmeticUser implements CosmeticHolder {
 
             // defers item updates to end of operation
             if(cosmetic instanceof CosmeticArmorType armorType) {
-                if (isInWardrobe()) return;
+                if (!prepareOnly && isInWardrobe()) return;
                 if (!(getEntity() instanceof HumanEntity humanEntity)) return;
 
                 boolean requireEmpty = Settings.getSlotOption(armorType.getEquipSlot()).isRequireEmpty();
-                boolean isAir = humanEntity.getInventory().getItem(armorType.getEquipSlot()).getType().isAir();
+                ItemStack equipped = humanEntity.getInventory().getItem(armorType.getEquipSlot());
+                boolean isAir = equipped.getType().isAir();
                 MessagesUtil.sendDebugMessages("updateCosmetic (All) - " + armorType.getId() + " - " + requireEmpty + " - " + isAir);
                 if (requireEmpty && !isAir) {
-                    equipmentDisplays.remove(armorType.getEquipSlot());
+                    // Ordinary equipment changes already send the real stack. A rule change does not.
+                    EquipmentDisplay previous = equipmentDisplays.remove(armorType.getEquipSlot());
+                    if (previous != null && !previous.requireEmpty()) {
+                        items.put(armorType.getEquipSlot(), equipped.clone());
+                    }
                     continue;
                 }
 
-                ItemStack item = armorType.getItem(this);
+                // Preserve virtual item builders for custom users and cosmetics.
+                ItemStack item = getClass() == CosmeticUser.class && armorType.getClass() == CosmeticArmorType.class
+                        ? armorType.getUpdateItem(this) : armorType.getItem(this);
                 cacheEquipmentDisplay(armorType, item);
                 items.put(HMCCInventoryUtils.getEquipmentSlot(armorType.getSlot()), item);
-            } else {
+            } else if (!armorOnly) {
                 behavior.dispatchUpdate(this);
             }
         }
 
         final Entity entity = this.getEntity();
-        if(!items.isEmpty() && entity != null) {
+        if(!prepareOnly && !items.isEmpty() && entity != null) {
+            List<Player> viewers = HMCCPacketManager.getViewers(entity.getLocation());
+            // Leaving spectator fires the show event before ordinary viewers receive the entity spawn.
+            if (entity instanceof Player owner && owner.getGameMode() == GameMode.SPECTATOR && needsTrackedEquipment()
+                    && me.lojosho.hibiscuscommons.HibiscusCommonsPlugin.isOnPaper()) {
+                Set<Player> tracking = owner.getTrackedBy();
+                viewers.removeIf(viewer -> viewer != owner && !tracking.contains(viewer));
+            }
             HMCCPacketManager.sendPacket(
                     NMSHandlers.getHandler().getPacketBuilder().buildEntityEquipmentSlotUpdatePacket(entity.getEntityId(), items),
-                    HMCCPacketManager.getViewers(entity.getLocation())
+                    viewers
             );
             MessagesUtil.sendDebugMessages("updateCosmetic (All) - end - " + items.size());
         }
@@ -498,7 +849,9 @@ public class CosmeticUser implements CosmeticHolder {
         int index = cosmetic.getEquipSlot().ordinal() * 2 + (packetDisplay ? 1 : 0);
         MergedEquipmentLore cached = cache == null ? null : cache.get(index);
         if (cached != null && cached.cosmetic() == cosmetic && cached.format().equals(format)
-                && cached.name().equals(name) && Objects.equals(cached.physical(), physical)
+                && cached.name().equals(name)
+                && (packetDisplay ? PacketLoreComparison.same(cached.physical(), physical)
+                                  : Objects.equals(cached.physical(), physical))
                 && Objects.equals(cached.template(), template)) {
             return cached.result();
         }
@@ -717,11 +1070,50 @@ public class CosmeticUser implements CosmeticHolder {
                 if (userWardrobeManager != userWardrobe
                     || userWardrobe.getWardrobeStatus() != UserWardrobeManager.WardrobeStatus.STOPPING) return;
                 userWardrobe.end();
-                userWardrobeManager = null;
+                if (userWardrobeManager == userWardrobe) userWardrobeManager = null;
             }, WardrobeSettings.getTransitionDelay()));
         } else {
             userWardrobe.end();
-            userWardrobeManager = null;
+            if (userWardrobeManager == userWardrobe) userWardrobeManager = null;
+        }
+    }
+
+    @ApiStatus.Internal
+    public void finishWardrobeDisplay(UserWardrobeManager manager) {
+        if (userWardrobeManager != manager) return;
+        // Prepare snapshots while still hidden. The normal tracking packet carries them to viewers.
+        try {
+            if (!destroyed && !isHidden()) updateCosmetic(true, true);
+        } finally {
+            if (userWardrobeManager == manager) userWardrobeManager = null;
+        }
+        // Vanilla tracking omits empty slots. Recheck them after showPlayer has run on viewers.
+        Player player = getPlayer();
+        if (player == null || destroyed || isHidden()) return;
+        for (EquipmentSlot slot : equipmentDisplays.keySet()) {
+            if (player.getInventory().getItem(slot).getType().isAir()) {
+                HMCCScheduler.runEntityLater(player, () -> sendEmptyEquipment(player, null), 2);
+                break;
+            }
+        }
+    }
+
+    /** Vanilla omits empty equipment from spawn. Wardrobe exit refreshes all viewers. */
+    @ApiStatus.Internal
+    public void sendEmptyEquipment(Player player, @Nullable Player viewer) {
+        if (destroyed || isHidden() || isInWardrobe() || !player.isOnline()
+                || getPlayer() != player || CosmeticUsers.getUser(player) != this) return;
+        Map<EquipmentSlot, ItemStack> items = new HashMap<>();
+        for (EquipmentSlot slot : equipmentDisplays.keySet()) {
+            ItemStack actual = player.getInventory().getItem(slot);
+            if (!actual.getType().isAir()) continue;
+            ItemStack display = getEquipmentDisplay(slot, actual);
+            if (display != null) items.put(slot, display);
+        }
+        if (!items.isEmpty()) {
+            HMCCPacketManager.sendPacket(
+                    NMSHandlers.getHandler().getPacketBuilder().buildEntityEquipmentSlotUpdatePacket(player.getEntityId(), items),
+                    viewer == null ? HMCCPacketManager.getViewers(player.getLocation()) : List.of(viewer));
         }
     }
 
@@ -833,6 +1225,24 @@ public class CosmeticUser implements CosmeticHolder {
         return getPlayer();
     }
 
+    /** An open dye window must not undo a later edit, even a remove and re-equip of the same item. */
+    @ApiStatus.Internal
+    public BooleanSupplier unchangedDyeSlot(CosmeticSlot slot) {
+        Player owner = getPlayer();
+        if (owner == null || !HMCCScheduler.ownsEntity(owner)) return () -> false;
+        long revision = slotRevisions.getOrDefault(slot, 0L);
+        Cosmetic worn = getCosmetic(slot);
+        Color color = getCosmeticColor(slot);
+        return () -> {
+            if (revision != slotRevisions.getOrDefault(slot, 0L) || !Objects.equals(color, getCosmeticColor(slot))) return false;
+            Cosmetic now = getCosmetic(slot);
+            if (now == worn) return true;
+            // A reload may rebind an unchanged slot to a new instance of the same definition.
+            Cosmetic current = worn == null ? null : worn.currentDyeDefinition();
+            return current != null && now != null && current == now.currentDyeDefinition();
+        };
+    }
+
     public Color getCosmeticColor(CosmeticSlot slot) {
         return colors.get(slot);
     }
@@ -841,7 +1251,8 @@ public class CosmeticUser implements CosmeticHolder {
         ArrayList<CosmeticSlot> dyeableSlots = new ArrayList<>();
 
         for (Cosmetic cosmetic : playerCosmetics.values()) {
-            if (cosmetic.isDyeable()) dyeableSlots.add(cosmetic.getSlot());
+            Cosmetic current = cosmetic.currentDyeDefinition();
+            if (current != null && current.isDyeable()) dyeableSlots.add(cosmetic.getSlot());
         }
 
         return dyeableSlots;
@@ -967,6 +1378,43 @@ public class CosmeticUser implements CosmeticHolder {
 
     public @NotNull List<HiddenReason> getHiddenReasons() {
         return hiddenReason;
+    }
+
+    private boolean reconcileEnvironment(Player player, BooleanSupplier current, boolean add) {
+        boolean mode = Settings.isDisabledGamemodesEnabled()
+                && Settings.getDisabledGamemodes().contains(player.getGameMode().toString());
+        boolean world = Settings.getDisabledWorlds().contains(player.getWorld().getName());
+        if (add) {
+            if (mode && !isHidden(HiddenReason.GAMEMODE)) hideCosmetics(HiddenReason.GAMEMODE);
+            if (!current.getAsBoolean() || destroyed) return false;
+            if (world && !isHidden(HiddenReason.WORLD)) hideCosmetics(HiddenReason.WORLD);
+            return current.getAsBoolean() && !destroyed;
+        }
+        if (!mode && isHidden(HiddenReason.GAMEMODE)) showCosmetics(HiddenReason.GAMEMODE);
+        if (!current.getAsBoolean() || destroyed) return false;
+        if (!world && isHidden(HiddenReason.WORLD)) showCosmetics(HiddenReason.WORLD);
+        return current.getAsBoolean() && !destroyed;
+    }
+
+    /** Reconcile command resets on the owner thread. External restrictions belong to their providers. */
+    @ApiStatus.Internal
+    public void clearInactiveHiddenReasons() {
+        Player player = getPlayer();
+        if (player == null) return;
+        BooleanSupplier activeSession = () -> getPlayer() == player && CosmeticUsers.getUser(uniqueId) == this;
+        if (!reconcileEnvironment(player, activeSession, true)
+                || !reconcileEnvironment(player, activeSession, false)) return;
+        for (HiddenReason reason : List.copyOf(hiddenReason)) {
+            boolean active = switch (reason) {
+                case COMMAND, ACTION, NONE -> false;
+                case DISABLED -> Settings.isAllPlayersHidden();
+                case GAMEMODE, WORLD -> true;
+                case POTION -> player.hasPotionEffect(PotionEffectType.INVISIBILITY);
+                case VANISH -> Hooks.isInvisible(uniqueId);
+                case WORLDGUARD, EMOTE, PLUGIN -> true;
+            };
+            if (!active) showCosmetics(reason);
+        }
     }
 
     public void clearHiddenReasons() {

@@ -1,6 +1,8 @@
 package com.hibiscusmc.hmccosmetics.gui.action.actions;
 
-import com.hibiscusmc.hmccosmetics.HMCCosmeticsPlugin;
+import com.hibiscusmc.hmccosmetics.user.CosmeticUsers;
+import com.hibiscusmc.hmccosmetics.util.HMCCScheduler;
+import me.lojosho.hibiscuscommons.HibiscusCommonsPlugin;
 import com.hibiscusmc.hmccosmetics.cosmetic.CosmeticHolder;
 import com.hibiscusmc.hmccosmetics.gui.action.Action;
 import com.hibiscusmc.hmccosmetics.user.CosmeticUser;
@@ -17,9 +19,29 @@ public class ActionConsoleCommand extends Action {
 
     @Override
     public void run(Player viewer, CosmeticHolder cosmeticHolder, String raw) {
-        // todo: some of these generalizations may require more specific implementations, for example,
-        // todo: what if we wanted to execute console commands only for the cosmetic holder?
-        HMCCosmeticsPlugin.getInstance().getServer().dispatchCommand(Bukkit.getConsoleSender(), Hooks.processPlaceholders(viewer, raw));
+        dispatch(viewer, cosmeticHolder, raw, null);
+    }
+
+    public void dispatch(Player viewer, CosmeticHolder holder, String raw, Runnable remaining) {
+        // Resolve player placeholders before leaving the player's region.
+        String command = Hooks.processPlaceholders(viewer, raw);
+        if (!HibiscusCommonsPlugin.isOnFolia()) {
+            Bukkit.dispatchCommand(Bukkit.getConsoleSender(), command);
+            if (remaining != null) remaining.run();
+            return;
+        }
+        CosmeticUser session = CosmeticUsers.getUser(viewer);
+        HMCCScheduler.run(() -> {
+            if (!viewer.isOnline() || CosmeticUsers.getUser(viewer) != session) return;
+            if (holder instanceof CosmeticUser owner && CosmeticUsers.getUser(owner.getUniqueId()) != owner) return;
+            Bukkit.dispatchCommand(Bukkit.getConsoleSender(), command);
+            if (remaining == null) return;
+            HMCCScheduler.runEntity(viewer, () -> {
+                if (!viewer.isOnline() || CosmeticUsers.getUser(viewer) != session) return;
+                if (holder instanceof CosmeticUser owner && CosmeticUsers.getUser(owner.getUniqueId()) != owner) return;
+                remaining.run();
+            });
+        });
     }
 
     @Override

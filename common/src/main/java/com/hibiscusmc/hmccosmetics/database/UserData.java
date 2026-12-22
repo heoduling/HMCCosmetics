@@ -15,6 +15,10 @@ public class UserData {
 
     @Getter
     private UUID owner;
+
+    public record PendingCosmetic(String id, int color) {}
+    @Getter
+    private final Map<CosmeticSlot, PendingCosmetic> pending = new ConcurrentHashMap<>();
     @Getter
     private Map<CosmeticSlot, Map.Entry<Cosmetic, Integer>> cosmetics;
     @Getter

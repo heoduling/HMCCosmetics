@@ -17,6 +17,11 @@ public interface DyeMenu {
      */
     void openMenu(@NotNull Player viewer, @NotNull CosmeticHolder cosmeticHolder, @NotNull Cosmetic cosmetic);
 
+    /** Legacy providers keep their original entry point and do not signal deferred completion. */
+    default void openMenu(Player viewer, CosmeticHolder holder, Cosmetic cosmetic, Runnable onEquip) {
+        openMenu(viewer, holder, cosmetic);
+    }
+
     /**
      * Reload is called whenever the plugin runs the setup sequence. As such, it will be called when the plugin starts up and reloads.
      * This is primarily to get new values that the reload might have changed.

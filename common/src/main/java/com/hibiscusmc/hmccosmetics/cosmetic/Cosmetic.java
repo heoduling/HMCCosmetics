@@ -23,6 +23,21 @@ import java.util.logging.Level;
 @Getter
 @Setter
 public abstract class Cosmetic {
+    private boolean loadedByDefaultProvider;
+
+    final void markDefaultDefinition() {
+        loadedByDefaultProvider = true;
+    }
+
+    @ApiStatus.Internal
+    public final @Nullable Cosmetic currentDyeDefinition() {
+        if (!loadedByDefaultProvider) return this;
+        Cosmetic current = Cosmetics.getCosmetic(getId());
+        if (current == null || !current.loadedByDefaultProvider || current.getClass() != getClass()
+                || current.getSlot() != getSlot() || !current.getId().equals(getId())) return null;
+        return current;
+    }
+
     protected static ItemStack UNDEFINED_DISPLAY_ITEM_STACK;
 
     static {
@@ -126,6 +141,21 @@ public abstract class Cosmetic {
     public ItemStack getItem() {
         if (item == null) return null;
         return item.clone();
+    }
+
+    record ItemError(String message, @Nullable String unresolvedMaterial) {}
+
+    // Validate the actual hook result, not a vanilla-only list of material names.
+    @Nullable
+    ItemError configuredItemError() {
+        if (item == null) return new ItemError("item is missing", null);
+        if (material == null || material.isBlank()) return new ItemError("item.material is missing", null);
+        if (item == UNDEFINED_DISPLAY_ITEM_STACK) return new ItemError("item could not be deserialized", null);
+        if (item.getType().isAir() && !material.equalsIgnoreCase("air")
+                && !material.equalsIgnoreCase("minecraft:air")) {
+            return new ItemError("item.material did not resolve: " + material, material);
+        }
+        return null;
     }
 
     /**

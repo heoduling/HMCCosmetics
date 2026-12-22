@@ -9,6 +9,7 @@ import com.hibiscusmc.hmccosmetics.config.Settings;
 import com.hibiscusmc.hmccosmetics.config.WardrobeSettings;
 import com.hibiscusmc.hmccosmetics.cosmetic.Cosmetic;
 import com.hibiscusmc.hmccosmetics.cosmetic.Cosmetics;
+import com.hibiscusmc.hmccosmetics.cosmetic.types.CosmeticArmorType;
 import com.hibiscusmc.hmccosmetics.database.Database;
 import com.hibiscusmc.hmccosmetics.gui.Menu;
 import com.hibiscusmc.hmccosmetics.gui.Menus;
@@ -25,6 +26,7 @@ import com.hibiscusmc.hmccosmetics.hooks.worldguard.WGListener;
 import com.hibiscusmc.hmccosmetics.listener.*;
 import com.hibiscusmc.hmccosmetics.packets.CosmeticPacketInterface;
 import com.hibiscusmc.hmccosmetics.user.CosmeticUser;
+import com.hibiscusmc.hmccosmetics.user.PacketLoreComparison;
 import com.hibiscusmc.hmccosmetics.user.CosmeticUsers;
 import com.hibiscusmc.hmccosmetics.util.HMCCScheduler;
 import com.hibiscusmc.hmccosmetics.util.ShutdownHandoff;
@@ -118,8 +120,17 @@ public final class HMCCosmeticsPlugin extends HibiscusPlugin {
         final File messageFile = Path.of(getInstance().getDataFolder().getPath(), "messages.yml").toFile();
         final File translationFile = Path.of(getInstance().getDataFolder().getPath(), "translations.yml").toFile();
         try {
-            CommentedConfiguration.loadConfiguration(configFile).syncWithConfig(configFile, getInstance().getResource("config.yml"),
-                    "database-settings", "wardrobe.wardrobes", "debug-mode", "wardrobe.viewer-location", "wardrobe.npc-location", "wardrobe.wardrobe-location", "wardrobe.leave-location");
+            var config = CommentedConfiguration.loadConfiguration(configFile);
+            var exclusions = new ArrayList<>(List.of("database-settings", "wardrobe.wardrobes", "debug-mode",
+                    "wardrobe.viewer-location", "wardrobe.npc-location", "wardrobe.wardrobe-location", "wardrobe.leave-location"));
+            // The file updater is case-sensitive. Let Settings merge defaults for legacy spellings.
+            String slotPath = "cosmetic-settings.slot-options";
+            var slots = config.getConfigurationSection(slotPath);
+            if (slots != null && slots.getKeys(false).stream().anyMatch(key ->
+                    !key.equals(key.toLowerCase(Locale.ROOT)) || slots.contains(key + ".add-elytra-componnt"))) {
+                exclusions.add(slotPath);
+            }
+            config.syncWithConfig(configFile, getInstance().getResource("config.yml"), exclusions.toArray(String[]::new));
             CommentedConfiguration.loadConfiguration(messageFile).syncWithConfig(messageFile, getInstance().getResource("messages.yml"));
             CommentedConfiguration.loadConfiguration(translationFile).syncWithConfig(translationFile, getInstance().getResource("translations.yml"));
         } catch (Exception e) {
@@ -133,7 +144,9 @@ public final class HMCCosmeticsPlugin extends HibiscusPlugin {
         }
 
         // Setup
-        setup();
+        PacketLoreComparison.initialize();
+        CosmeticArmorType.initializeHiddenArmor();
+        setup(true);
         setPacketInterface(new CosmeticPacketInterface());
 
         // Search Service
@@ -161,6 +174,7 @@ public final class HMCCosmeticsPlugin extends HibiscusPlugin {
 
         if (HibiscusCommonsPlugin.isOnPaper()) {
             getServer().getPluginManager().registerEvents(new PaperPlayerGameListener(), this);
+            PaperPlayerGameListener.registerOffhand(this);
         }
         // Nexo resource-pack shading. Registered as a plain listener (not a HibiscusCommons Hook) so it
         // doesn't collide with HibiscusCommons' own "Nexo" item hook, and only when Nexo is present so
@@ -176,9 +190,10 @@ public final class HMCCosmeticsPlugin extends HibiscusPlugin {
             if (Settings.isPreferHMCColorDyeMenu() && Hooks.isActiveHook("HMCColor")) {
                 DyeMenuProvider.setDyeMenuProvider(new HMCColorDyeMenu());
             } else {
-                DyeMenuProvider.setDyeMenuProvider(new InternalDyeMenu());
+                InternalDyeMenu internal = new InternalDyeMenu();
+                DyeMenuProvider.setDyeMenuProvider(internal);
+                internal.reload();
             }
-            // Reload method called in setup, do not need to call it here as all we do is set the provider.
         } catch (IllegalStateException e) {
             getLogger().warning("Unable to set a dye menu. There is likely another plugin registering another dye menu.");
         }
@@ -256,6 +271,8 @@ public final class HMCCosmeticsPlugin extends HibiscusPlugin {
             getLogger().log(Level.SEVERE, "Unable to close the cosmetic database during shutdown", ex);
             databaseClosed = CompletableFuture.failedFuture(ex);
         }
+
+        if (Bukkit.isStopping()) Database.awaitShutdown(databaseClosed);
 
         List<CompletableFuture<HMCCScheduler.CleanupResult>> cleanups = new ArrayList<>();
         for (Player player : List.copyOf(Bukkit.getOnlinePlayers())) {
@@ -403,6 +420,10 @@ public final class HMCCosmeticsPlugin extends HibiscusPlugin {
     }
 
     public static void setup() {
+        setup(false);
+    }
+
+    private static void setup(boolean startup) {
         getInstance().reloadConfig();
         for (CosmeticUser user : CosmeticUsers.values()) user.clearEquipmentNameFormats();
 
@@ -459,30 +480,13 @@ public final class HMCCosmeticsPlugin extends HibiscusPlugin {
         }
 
         // Cosmetics setup
-        Cosmetics.setup();
+        Cosmetics.setup(startup);
 
         // Menus setup
         Menus.setup();
 
         // Dye Menu Reload
         DyeMenuProvider.reload();
-
-        // For reloads
-        /*
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            CosmeticUser user = CosmeticUsers.getUser(player.getUniqueId());
-            if (user == null) continue;
-            for (Cosmetic cosmetic : user.getCosmetic()) {
-                Color color = user.getCosmeticColor(cosmetic.getSlot());
-                Cosmetic newCosmetic = Cosmetics.getCosmetic(cosmetic.getId());
-                user.removeCosmeticSlot(cosmetic);
-
-                if (newCosmetic == null) continue;
-                user.addPlayerCosmetic(newCosmetic, color);
-            }
-            user.updateCosmetic();
-        }
-         */
 
         getInstance().getLogger().info("Successfully Enabled HMCCosmetics");
         getInstance().getLogger().info(Cosmetics.values().size() + " Cosmetics Successfully Setup");
@@ -491,5 +495,6 @@ public final class HMCCosmeticsPlugin extends HibiscusPlugin {
         getInstance().getLogger().info("Data storage is set to " + DatabaseSettings.getDatabaseType());
 
         Bukkit.getPluginManager().callEvent(new HMCCosmeticSetupEvent());
+        Cosmetics.refreshWornArmor();
     }
 }

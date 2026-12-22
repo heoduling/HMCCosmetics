@@ -110,7 +110,7 @@ public class Settings {
     private static boolean nexoChangeReload;
     @Getter
     private static boolean worldGuardMoveCheck;
-    private static final Map<EquipmentSlot, SlotOptionConfig> slotOptions = new ConcurrentHashMap<>();
+    private static volatile Map<EquipmentSlot, SlotOptionConfig> slotOptions = new ConcurrentHashMap<>();
     @Getter
     private static boolean destroyLooseCosmetics;
     @Getter
@@ -176,7 +176,7 @@ public class Settings {
     @Getter
     private static String lockedCosmeticColor;
     @Getter @Setter
-    private static boolean allPlayersHidden;
+    private static volatile boolean allPlayersHidden;
     @Getter
     private static boolean wardrobeHideHud;
     @Getter
@@ -228,12 +228,38 @@ public class Settings {
         preventOffhandSwapping = cosmeticSettings.node(COSMETIC_OFFHAND_PREVENT_SWAPPING).getBoolean(false);
         equipmentNameFormat = cosmeticSettings.node(EQUIPMENT_NAME_FORMAT_PATH).getString("<gray><equipment_name>");
 
-        cosmeticSettings.node(SLOT_OPTIONS_PATH).childrenMap().forEach((key, value) -> {
-            EquipmentSlot slot = convertConfigToEquipment(key.toString().toLowerCase());
+        Map<EquipmentSlot, SlotOptionConfig> nextSlots = new ConcurrentHashMap<>();
+        ConfigurationNode options = cosmeticSettings.node(SLOT_OPTIONS_PATH);
+        if (!options.empty() && !options.isMap()) throw new IllegalArgumentException("Invalid slot-options section");
+        Map<EquipmentSlot, ConfigurationNode> configured = new java.util.EnumMap<>(EquipmentSlot.class);
+        options.childrenMap().forEach((key, value) -> {
+            EquipmentSlot slot = convertConfigToEquipment(key.toString().toLowerCase(java.util.Locale.ROOT));
             if (slot == null) {
                 MessagesUtil.sendDebugMessages("Invalid slot option: " + key, Level.WARNING);
                 return;
             }
+            if (!value.empty() && !value.isMap()) throw new IllegalArgumentException("Invalid slot option: " + key);
+            if (configured.putIfAbsent(slot, value.copy()) != null) {
+                HMCCosmeticsPlugin.getInstance().getLogger().warning("Duplicate slot-options key " + key + ". Using the first definition for " + slot);
+            }
+        });
+        try {
+            var defaults = me.lojosho.shaded.configurate.yaml.YamlConfigurationLoader.builder()
+                    .url(Settings.class.getResource("/config.yml")).build().load()
+                    .node(COSMETIC_SETTINGS_PATH, SLOT_OPTIONS_PATH);
+            defaults.childrenMap().forEach((key, value) -> {
+                EquipmentSlot slot = convertConfigToEquipment(key.toString());
+                if (slot == null) return;
+                ConfigurationNode section = configured.computeIfAbsent(slot, ignored -> value.copy());
+                value.childrenMap().forEach((field, fallback) -> {
+                    if (field.equals("add-elytra-component") && !section.node("add-elytra-componnt").virtual()) return;
+                    if (section.node(field).virtual()) section.node(field).from(fallback);
+                });
+            });
+        } catch (me.lojosho.shaded.configurate.ConfigurateException ex) {
+            throw new IllegalStateException("Cannot read bundled slot defaults", ex);
+        }
+        configured.forEach((slot, value) -> {
             boolean addEnchantments = value.node("add-enchantments").getBoolean(false);
             boolean requireEmpty = value.node("require-empty").getBoolean(false);
             ConfigurationNode elytraComponent = value.node("add-elytra-component");
@@ -251,7 +277,7 @@ public class Settings {
                 String componentName = component.getString();
                 if (componentName != null) equipmentExtraComponents.add(componentName);
             });
-            slotOptions.put(slot, new SlotOptionConfig(slot, addEnchantments, requireEmpty, addElytraComponent, equipmentNamePassThrough, equipmentLorePassThrough, equipmentAttributesPassThrough, attemptDamagePassthrough, equipmentExtraPassThrough, equipmentExtraComponents));
+            nextSlots.put(slot, new SlotOptionConfig(slot, addEnchantments, requireEmpty, addElytraComponent, equipmentNamePassThrough, equipmentLorePassThrough, equipmentAttributesPassThrough, attemptDamagePassthrough, equipmentExtraPassThrough, equipmentExtraComponents));
         });
 
         tickPeriod = cosmeticSettings.node(TICK_PERIOD_PATH).getInt(-1);
@@ -317,6 +343,7 @@ public class Settings {
 
         ConfigurationNode worldGuardSettings = hookSettings.node(HOOK_WORLDGUARD_PATH);
         worldGuardMoveCheck = worldGuardSettings.node(HOOK_WG_MOVE_CHECK_PATH).getBoolean(true);
+        slotOptions = nextSlots;
     }
 
     public static Vector loadVector(final ConfigurationNode config) {
@@ -324,8 +351,7 @@ public class Settings {
     }
 
     public static SlotOptionConfig getSlotOption(EquipmentSlot slot) {
-        if (!slotOptions.containsKey(slot)) slotOptions.put(slot, new SlotOptionConfig(slot, false, false, false, true, true, true, true, false, List.of()));
-        return slotOptions.get(slot);
+        return slotOptions.computeIfAbsent(slot, key -> new SlotOptionConfig(key, false, false, false, true, true, true, true, false, List.of()));
     }
 
     public static void setDebugMode(boolean newSetting) {

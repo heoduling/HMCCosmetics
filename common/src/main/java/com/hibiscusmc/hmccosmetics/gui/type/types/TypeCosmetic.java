@@ -5,6 +5,8 @@ import com.hibiscusmc.hmccosmetics.cosmetic.Cosmetic;
 import com.hibiscusmc.hmccosmetics.cosmetic.CosmeticHolder;
 import com.hibiscusmc.hmccosmetics.cosmetic.Cosmetics;
 import com.hibiscusmc.hmccosmetics.cosmetic.types.CosmeticArmorType;
+import com.hibiscusmc.hmccosmetics.gui.Menu;
+import com.hibiscusmc.hmccosmetics.gui.Menus;
 import com.hibiscusmc.hmccosmetics.gui.action.Actions;
 import com.hibiscusmc.hmccosmetics.gui.special.DyeMenuProvider;
 import com.hibiscusmc.hmccosmetics.gui.type.Type;
@@ -36,6 +38,17 @@ public class TypeCosmetic extends Type {
 
     @Override
     public void run(Player viewer, CosmeticHolder cosmeticHolder, ConfigurationNode config, ClickType clickType) {
+        runFromMenu(viewer, cosmeticHolder, config, clickType, null, -1);
+    }
+
+    public void runFromMenu(Player viewer, CosmeticHolder cosmeticHolder, ConfigurationNode config,
+                            ClickType clickType, String menuId, int slot) {
+        Menu menu = menuId == null ? null : Menus.getMenu(menuId);
+        if (menuId == null || menu != null) runFromMenu(viewer, cosmeticHolder, config, clickType, menu, slot, false);
+    }
+
+    public void runFromMenu(Player viewer, CosmeticHolder cosmeticHolder, ConfigurationNode config,
+                            ClickType clickType, Menu source, int slot, boolean ignorePermission) {
         MessagesUtil.sendDebugMessages("Running Cosmetic Click Type");
         if (config.node("cosmetic").virtual()) {
             MessagesUtil.sendDebugMessages("Cosmetic Config Field Virtual");
@@ -57,15 +70,16 @@ public class TypeCosmetic extends Type {
             MessagesUtil.sendMessage(viewer, "no-cosmetic-permission");
             try {
                 if (!actionConfig.node("no-permission").virtual()) actionStrings.addAll(actionConfig.node("no-permission").getList(String.class));
-                Actions.runActions(viewer, cosmeticHolder, actionStrings);
+                if (source == null || source.allowsClick(viewer, slot, ignorePermission, false)) Actions.runActions(viewer, cosmeticHolder, actionStrings);
             } catch (SerializationException e) {
                 e.printStackTrace();
             }
             return;
         }
 
-        boolean isUnEquippingCosmetic = false;
-        if (cosmeticHolder.getCosmetic(cosmetic.getSlot()) == cosmetic) isUnEquippingCosmetic = true;
+        Cosmetic worn = cosmeticHolder.getCosmetic(cosmetic.getSlot());
+        boolean isUnEquippingCosmetic = worn == cosmetic || (cosmeticHolder instanceof CosmeticUser
+                && worn != null && worn.currentDyeDefinition() == cosmetic);
 
         String dyeClick = Settings.getCosmeticDyeClickType();
         String requiredClick;
@@ -82,42 +96,52 @@ public class TypeCosmetic extends Type {
 
         MessagesUtil.sendDebugMessages("Running Actions - Handling Cosmetic");
 
+        boolean refreshed = false;
         try {
-            if (!actionConfig.node("any").virtual()) actionStrings.addAll(actionConfig.node("any").getList(String.class));
-
-            if (clickType != null) {
-                if (clickType.isLeftClick()) {
-                    if (!actionConfig.node("left-click").virtual()) actionStrings.addAll(actionConfig.node("left-click").getList(String.class));
-                }
-                if (clickType.isRightClick()) {
-                    if (!actionConfig.node("right-click").virtual()) actionStrings.addAll(actionConfig.node("right-click").getList(String.class));
-                }
-                if (clickType.equals(ClickType.SHIFT_LEFT)) {
-                    if (!actionConfig.node("shift-left-click").virtual()) actionStrings.addAll(actionConfig.node("shift-left-click").getList(String.class));
-                }
-                if (clickType.equals(ClickType.SHIFT_RIGHT)) {
-                    if (!actionConfig.node("shift-right-click").virtual()) actionStrings.addAll(actionConfig.node("shift-right-click").getList(String.class));
-                }
-            }
+            Actions.collectClickActions(actionConfig, clickType, actionStrings);
 
             if (isUnEquippingCosmetic) {
-                if (!actionConfig.node("on-unequip").virtual()) actionStrings.addAll(actionConfig.node("on-unequip").getList(String.class));
-                MessagesUtil.sendDebugMessages("on-unequip");
-                cosmeticHolder.removeCosmeticSlot(cosmetic);
+                boolean removed;
+                if (cosmeticHolder instanceof CosmeticUser user) {
+                    removed = user.removeFromMenu(worn);
+                } else {
+                    cosmeticHolder.removeCosmeticSlot(cosmetic);
+                    removed = cosmeticHolder.getCosmetic(cosmetic.getSlot()) == null;
+                }
+                if (removed && !actionConfig.node("on-unequip").virtual())
+                    actionStrings.addAll(actionConfig.node("on-unequip").getList(String.class));
             } else {
-                if (!actionConfig.node("on-equip").virtual()) actionStrings.addAll(actionConfig.node("on-equip").getList(String.class));
                 MessagesUtil.sendDebugMessages("on-equip");
                 MessagesUtil.sendDebugMessages("Preparing for on-equip with the following checks:");
                 MessagesUtil.sendDebugMessages("CosmeticDyeable? " + cosmetic.isDyeable() + " / isDyeClick? " + isDyeClick + " / isHMCColorActive? " + Hooks.isActiveHook("HMCColor"));
-                // TODO: Redo this
-                if (cosmetic.isDyeable() && isDyeClick && DyeMenuProvider.canOpenDyeMenu()) {
-                    DyeMenuProvider.openMenu(viewer, cosmeticHolder, cosmetic);
-                } else if (isRequiredClick) {
-                    cosmeticHolder.addCosmetic(cosmetic);
+                boolean dye = cosmetic.isDyeable() && isDyeClick && DyeMenuProvider.canOpenDyeMenu();
+                if (dye || isRequiredClick) {
+                    ConfigurationNode equipAction = actionConfig.node("on-equip");
+                    List<String> success = equipAction.virtual() ? List.of() : equipAction.getList(String.class);
+                    Runnable equip = dye ? () -> DyeMenuProvider.openMenu(viewer, cosmeticHolder, cosmetic,
+                            () -> source == null || source.allowsClick(viewer, slot, ignorePermission, true),
+                            () -> {
+                                if (!success.isEmpty() && (source == null
+                                        || source.allowsClick(viewer, slot, ignorePermission, false))) {
+                                    Actions.runActions(viewer, cosmeticHolder, success);
+                                }
+                            })
+                            : () -> cosmeticHolder.addCosmetic(cosmetic);
+                    boolean applied;
+                    if (cosmeticHolder instanceof CosmeticUser user) {
+                        // A legacy provider can equip synchronously. Deferred confirmations run separately.
+                        CosmeticUser.MenuResult result = user.applyFromMenu(cosmetic, equip);
+                        refreshed = result.refreshed();
+                        applied = result.applied();
+                    } else {
+                        equip.run();
+                        applied = !dye && cosmeticHolder.getCosmetic(cosmetic.getSlot()) == cosmetic;
+                    }
+                    if (applied) actionStrings.addAll(success);
                 }
             }
 
-            Actions.runActions(viewer, cosmeticHolder, actionStrings);
+            if (source == null || source.allowsClick(viewer, slot, ignorePermission, false)) Actions.runActions(viewer, cosmeticHolder, actionStrings);
 
         } catch (SerializationException e) {
             e.printStackTrace();
@@ -129,7 +153,7 @@ public class TypeCosmetic extends Type {
                 HMCCScheduler.runEntityLater(viewer, run, 1);
             }
         }
-        run.run();
+        if (!refreshed) run.run();
         MessagesUtil.sendDebugMessages("Finished Type Click Run");
     }
 
@@ -159,7 +183,7 @@ public class TypeCosmetic extends Type {
 
         if (cosmeticHolder.hasCosmeticInSlot(cosmetic) && !config.node("equipped-item").virtual()) {
             MessagesUtil.sendDebugMessages("GUI Equipped Item");
-            ConfigurationNode equippedItem = config.node("equipped-item");
+            ConfigurationNode equippedItem = config.node("equipped-item").copy();
 
             // If not defined, use the item defined in the regular item
             try {
@@ -181,7 +205,7 @@ public class TypeCosmetic extends Type {
 
         if (!cosmeticHolder.canEquipCosmetic(cosmetic, true) && !config.node("locked-item").virtual()) {
             MessagesUtil.sendDebugMessages("GUI Locked Item");
-            ConfigurationNode lockedItem = config.node("locked-item");
+            ConfigurationNode lockedItem = config.node("locked-item").copy();
 
             // If not defined, use the item defined in the regular item
             try {

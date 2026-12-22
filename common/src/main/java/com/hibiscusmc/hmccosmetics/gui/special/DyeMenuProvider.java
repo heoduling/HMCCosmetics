@@ -3,8 +3,16 @@ package com.hibiscusmc.hmccosmetics.gui.special;
 import com.hibiscusmc.hmccosmetics.config.Settings;
 import com.hibiscusmc.hmccosmetics.cosmetic.Cosmetic;
 import com.hibiscusmc.hmccosmetics.cosmetic.CosmeticHolder;
+import com.hibiscusmc.hmccosmetics.user.CosmeticUser;
+import com.hibiscusmc.hmccosmetics.user.CosmeticUsers;
+import com.hibiscusmc.hmccosmetics.util.HMCCScheduler;
+import org.bukkit.Color;
 import org.bukkit.entity.Player;
+
 import org.jetbrains.annotations.NotNull;
+
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 public class DyeMenuProvider {
 
@@ -35,6 +43,52 @@ public class DyeMenuProvider {
             throw new IllegalStateException("Unable to open a dye menu without instance of it.");
         }
         instance.openMenu(viewer, cosmeticHolder, cosmetic);
+    }
+
+    public static void openMenu(Player viewer, CosmeticHolder holder, Cosmetic cosmetic, Runnable onEquip) {
+        if (instance == null) throw new IllegalStateException("No dye menu provider registered.");
+        instance.openMenu(viewer, holder, cosmetic, onEquip);
+    }
+
+    private record MenuConfirmation(BooleanSupplier allowed, Runnable action) implements Runnable {
+        @Override public void run() { action.run(); }
+    }
+
+    public static void openMenu(Player viewer, CosmeticHolder holder, Cosmetic cosmetic,
+                                BooleanSupplier allowed, Runnable onEquip) {
+        openMenu(viewer, holder, cosmetic, new MenuConfirmation(allowed, onEquip));
+    }
+
+    /** Each window owns one confirmation. Re-resolve permissions and the definition after a reload. */
+    public static Consumer<Color> confirmation(Player viewer, CosmeticHolder holder, Cosmetic original, Runnable onEquip) {
+        BooleanSupplier unchanged = holder instanceof CosmeticUser user
+                ? user.unchangedDyeSlot(original.getSlot()) : () -> true;
+        return new Consumer<>() {
+            private boolean submitted;
+
+            @Override
+            public void accept(Color color) {
+                if (submitted) return;
+                submitted = true;
+                if (!viewer.isOnline() || !canOpenDyeMenu()) return;
+                Cosmetic current = original.currentDyeDefinition();
+                if (current == null || !current.isDyeable()) return;
+                if (holder instanceof CosmeticUser user) {
+                    Player owner = user.getPlayer();
+                    if (owner == null || CosmeticUsers.getUser(owner) != user || !HMCCScheduler.ownsEntity(owner)) return;
+                }
+                if (onEquip instanceof MenuConfirmation menu && !menu.allowed().getAsBoolean()) return;
+                if (!unchanged.getAsBoolean() || !holder.canEquipCosmetic(current)) return;
+                Runnable equip = () -> holder.addCosmetic(current, color);
+                if (holder instanceof CosmeticUser user) {
+                    if (!user.applyFromMenu(current, equip).applied()) return;
+                } else {
+                    equip.run();
+                    if (holder.getCosmetic(current.getSlot()) != current) return;
+                }
+                onEquip.run();
+            }
+        };
     }
 
     /**

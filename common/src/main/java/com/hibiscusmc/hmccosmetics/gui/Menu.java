@@ -60,6 +60,7 @@ public class Menu {
     @Getter
     private final String permissionNode;
     private final Map<Integer, List<MenuItem>> items;
+    private final Map<Object, Cosmetic> targets = new HashMap<>();
     @Getter
     private final int refreshRate;
 
@@ -121,6 +122,10 @@ public class Menu {
                 if (Types.isType(typeId)) type = Types.getType(typeId);
             }
 
+            if (type instanceof TypeCosmetic) {
+                Cosmetic target = Cosmetics.getCosmetic(config.node("cosmetic").getString(""));
+                if (target != null) targets.put(config.key(), target);
+            }
             for (Integer slot : slots) {
                 MenuItem menuItem = new MenuItem(slots, item, type, priority, config);
                 if (items.containsKey(slot)) {
@@ -170,7 +175,7 @@ public class Menu {
             Runnable run = () -> {
                 if (gui.getInventory().getViewers().isEmpty() && task.get() != null) task.get().cancel();
 
-                updateMenu(viewer, cosmeticHolder, gui);
+                updateMenu(viewer, cosmeticHolder, gui, ignorePermission);
             };
 
             if (refreshRate != -1) {
@@ -191,7 +196,7 @@ public class Menu {
 
         Runnable openGuiTask = () -> {
             gui.open(viewer);
-            updateMenu(viewer, cosmeticHolder, gui); // fixes shading? I know I do this twice but it's easier than writing a whole new class to deal with this shit
+            updateMenu(viewer, cosmeticHolder, gui, ignorePermission); // fixes shading? I know I do this twice but it's easier than writing a whole new class to deal with this shit
         };
 
         // API
@@ -210,7 +215,7 @@ public class Menu {
         }
     }
 
-    private void updateMenu(Player viewer, CosmeticHolder cosmeticHolder, Gui gui) {
+    private void updateMenu(Player viewer, CosmeticHolder cosmeticHolder, Gui gui, boolean ignorePermission) {
         StringBuilder title = new StringBuilder(this.title);
 
         int row = 0;
@@ -235,7 +240,7 @@ public class Menu {
                         // Handles the items
                         List<MenuItem> menuItems = items.get(i);
                         MenuItem item = menuItems.getFirst();
-                        updateItem(viewer, cosmeticHolder, gui, i);
+                        updateItem(viewer, cosmeticHolder, gui, ignorePermission, i);
 
                         if (item.type() instanceof TypeCosmetic) {
                             Cosmetic cosmetic = Cosmetics.getCosmetic(item.itemConfig().node("cosmetic").getString(""));
@@ -270,7 +275,7 @@ public class Menu {
                     if (items.containsKey(i)) {
                         List<MenuItem> menuItems = items.get(i);
                         MenuItem item = menuItems.getFirst();
-                        updateItem(viewer, cosmeticHolder, gui, i, (itemStack -> {
+                        updateItem(viewer, cosmeticHolder, gui, ignorePermission, i, (itemStack -> {
                             // Handles the items
                             if (item.type() instanceof TypeCosmetic) {
                                 Cosmetic cosmetic = Cosmetics.getCosmetic(item.itemConfig().node("cosmetic").getString(""));
@@ -298,7 +303,7 @@ public class Menu {
             case null, default -> {
                 for (int i = 0; i < gui.getInventory().getSize(); i++) {
                     if (items.containsKey(i)) {
-                        updateItem(viewer, cosmeticHolder, gui, i);
+                        updateItem(viewer, cosmeticHolder, gui, ignorePermission, i);
                     }
                 }
             }
@@ -315,11 +320,11 @@ public class Menu {
         return color != null ? color : NamedTextColor.WHITE;
     }
 
-    private void updateItem(Player viewer, CosmeticHolder cosmeticHolder, Gui gui, int slot) {
-        updateItem(viewer, cosmeticHolder, gui, slot, null);
+    private void updateItem(Player viewer, CosmeticHolder cosmeticHolder, Gui gui, boolean ignorePermission, int slot) {
+        updateItem(viewer, cosmeticHolder, gui, ignorePermission, slot, null);
     }
 
-    private void updateItem(Player viewer, CosmeticHolder cosmeticHolder, Gui gui, int slot, @Nullable Consumer<ItemStack> consumer) {
+    private void updateItem(Player viewer, CosmeticHolder cosmeticHolder, Gui gui, boolean ignorePermission, int slot, @Nullable Consumer<ItemStack> consumer) {
         if (!items.containsKey(slot)) return;
         List<MenuItem> menuItems = items.get(slot);
         if (menuItems.isEmpty()) return;
@@ -340,6 +345,15 @@ public class Menu {
             if (modifiedItem.getType().isAir()) continue;
             GuiItem guiItem = ItemBuilder.from(modifiedItem).asGuiItem();
             guiItem.setAction(event -> {
+                if (!allowsClick(viewer, slot, ignorePermission, false)) {
+                    event.setCancelled(true);
+                    MessagesUtil.sendMessage(viewer, "menu-changed");
+                    // Never close a replacement window opened by another callback.
+                    HMCCScheduler.runEntityLater(viewer, () -> {
+                        if (viewer.getOpenInventory().getTopInventory() == gui.getInventory()) viewer.closeInventory();
+                    }, 1);
+                    return;
+                }
                 UUID uuid = viewer.getUniqueId();
                 if (Settings.isMenuClickCooldown()) {
                     Long userCooldown = Menus.getCooldown(uuid);
@@ -353,8 +367,12 @@ public class Menu {
                 }
                 MessagesUtil.sendDebugMessages("Updated Menu Item in slot number " + slot);
                 final ClickType clickType = event.getClick();
-                if (type != null) type.run(viewer, cosmeticHolder, item.itemConfig(), clickType);
-                updateMenu(viewer, cosmeticHolder, gui);
+                if (type != null && type.getClass() == TypeCosmetic.class) {
+                    ((TypeCosmetic) type).runFromMenu(viewer, cosmeticHolder, item.itemConfig(), clickType, this, slot, ignorePermission);
+                } else if (type != null) {
+                    type.run(viewer, cosmeticHolder, item.itemConfig(), clickType);
+                }
+                updateMenu(viewer, cosmeticHolder, gui, ignorePermission);
             });
 
             MessagesUtil.sendDebugMessages("Set an item in slot " + slot + " in the menu of " + getId());
@@ -399,6 +417,60 @@ public class Menu {
     public boolean canOpen(Player player) {
         if (permissionNode.isEmpty()) return true;
         return player.isOp() || player.hasPermission(permissionNode);
+    }
+
+    /** Most clicks use the same instance. After a reload compare the ordered candidates
+     * for this slot, including non-equip actions and competing entries with higher priority. */
+    public boolean isCurrentSlot(int slot) {
+        return matchesSlot(Menus.getMenu(id), slot, false);
+    }
+
+    public boolean allowsClick(Player viewer, int slot, boolean ignorePermission, boolean dyeConfirmation) {
+        Menu live = Menus.getMenu(id);
+        return live != null && (ignorePermission || live.canOpen(viewer))
+                && matchesSlot(live, slot, dyeConfirmation);
+    }
+
+    private boolean matchesSlot(Menu live, int slot, boolean dyeConfirmation) {
+        if (live == this) return true;
+        if (live == null || live.rows != rows || !permissionNode.equals(live.permissionNode)) return false;
+        List<MenuItem> before = items.get(slot);
+        List<MenuItem> now = live.items.get(slot);
+        if (before == null || now == null || before.size() != now.size()) return false;
+        for (int i = 0; i < before.size(); i++) {
+            MenuItem a = before.get(i);
+            MenuItem b = now.get(i);
+            Object key = a.itemConfig().key();
+            if (a.type() != b.type() || !Objects.equals(key, b.itemConfig().key())) return false;
+            Cosmetic target = targets.get(key);
+            if (target != null && (live.targets.get(key) == null
+                    || target.currentDyeDefinition() != live.targets.get(key))) return false;
+            if (!Objects.equals(a.itemConfig().raw(), b.itemConfig().raw())) {
+                if (!dyeConfirmation) return false;
+                // A changed action list invalidates the reward, not the selected color.
+                ConfigurationNode oldNode = a.itemConfig().copy();
+                ConfigurationNode newNode = b.itemConfig().copy();
+                oldNode.removeChild("actions");
+                newNode.removeChild("actions");
+                if (!Objects.equals(oldNode.raw(), newNode.raw())) return false;
+            }
+        }
+        return true;
+    }
+
+    /** Check the live menu, including the original item key when several entries share a slot. */
+    public boolean matchesEquipAction(int slot, Object key, Type type, String cosmetic, List<String> expected) {
+        for (MenuItem item : items.getOrDefault(slot, List.of())) {
+            ConfigurationNode node = item.itemConfig();
+            if (item.type() != type || !Objects.equals(key, node.key())) continue;
+            try {
+                return cosmetic.equals(node.node("cosmetic").getString())
+                        && expected.equals(node.node("actions", "on-equip").getList(String.class, List.of()));
+            } catch (SerializationException ignored) {
+                return false;
+            }
+        }
+        return false;
     }
 
     public static Comparator<MenuItem> priorityCompare = Comparator.comparing(MenuItem::priority).reversed();

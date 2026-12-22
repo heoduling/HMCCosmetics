@@ -25,12 +25,13 @@ public abstract class SQLData extends Data {
                 try (ResultSet rs = preparedStatement.executeQuery()) {
                     if (rs.next()) {
                         String rawData = rs.getString("COSMETICS");
-                        Map<CosmeticSlot, Map.Entry<Cosmetic, Integer>> cosmetics = deserializeData(rawData);
+                        Map<CosmeticSlot, Map.Entry<Cosmetic, Integer>> cosmetics = deserializeData(rawData, data);
                         data.setCosmetics(cosmetics);
                     }
                 }
             } catch (SQLException e) {
-                e.printStackTrace();
+                // Only a successful query with no row represents a new player.
+                throw new IllegalStateException("Unable to read cosmetics for " + uniqueId, e);
             }
             return data;
         });
@@ -50,7 +51,23 @@ public abstract class SQLData extends Data {
                 throw new RuntimeException(e);
             }
         };
-        Database.submitWrite(run);
+        Database.submitWrite(uniqueId, run);
+    }
+
+    @Override
+    public void clear(UUID uniqueId) {
+        clearAsync(uniqueId);
+    }
+
+    public CompletableFuture<Void> clearAsync(UUID uniqueId) {
+        return Database.submitWrite(uniqueId.toString(), () -> {
+            try (PreparedStatement statement = preparedStatement("DELETE FROM COSMETICDATABASE WHERE UUID=?;")) {
+                statement.setString(1, uniqueId.toString());
+                statement.executeUpdate();
+            } catch (SQLException e) {
+                throw new IllegalStateException("Unable to clear cosmetics for " + uniqueId, e);
+            }
+        });
     }
 
     public abstract PreparedStatement preparedStatement(String query);

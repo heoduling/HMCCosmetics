@@ -31,21 +31,29 @@ public class HMCCServerUtils {
         return NMSHandlers.getHandler().getUtilHandler().getEntity(entityId, world);
     }
 
-    /**
-     * This takes in a string like #FFFFFF to convert it into a Bukkit color
-     * @param colorStr
-     * @return
-     */
+    // The dye menu has a white fallback. Commands must distinguish invalid input from white.
     public static Color hex2Rgb(String colorStr) {
-        if (colorStr.startsWith("#")) return Color.fromRGB(Integer.valueOf(colorStr.substring(1), 16));
-        if (colorStr.startsWith("0x")) return Color.fromRGB(Integer.valueOf(colorStr.substring(2), 16));
-        if (colorStr.contains(",")) {
-            String[] colorString = colorStr.replace(" ", "").split(",");
-            for (String color : colorString) if (Integer.valueOf(color) == null) return Color.WHITE;
-            Color.fromRGB(Integer.valueOf(colorString[0]), Integer.valueOf(colorString[1]), Integer.valueOf(colorString[2]));
-        }
+        Color color = parseColor(colorStr);
+        return color == null ? Color.WHITE : color;
+    }
 
-        return Color.WHITE;
+    public static @Nullable Color parseColor(String text) {
+        if (text.startsWith("#") || text.startsWith("0x") || text.startsWith("0X")) {
+            String hex = text.substring(text.startsWith("#") ? 1 : 2);
+            if (!hex.matches("[0-9a-fA-F]{6}")) return null;
+            return Color.fromRGB(Integer.parseInt(hex, 16));
+        }
+        String[] parts = text.split(",", -1);
+        if (parts.length != 3) return null;
+        int rgb = 0;
+        for (String part : parts) {
+            String value = part.trim();
+            if (!value.matches("[0-9]{1,3}")) return null;
+            int channel = Integer.parseInt(value);
+            if (channel > 255) return null;
+            rgb = (rgb << 8) | channel;
+        }
+        return Color.fromRGB(rgb);
     }
 
     /**

@@ -337,7 +337,13 @@ public class UserWardrobeManager {
                 player.setGameMode(this.originalGamemode);
                 HMCCPacketManager.sendPacket(packetBuilder.buildPlayerGamemodeChangePacket(this.originalGamemode), viewer);
             }
-            if (!shuttingDown) user.showPlayer();
+            if (!shuttingDown) {
+                try {
+                    user.finishWardrobeDisplay(this);
+                } finally {
+                    user.showPlayer();
+                }
+            }
 
             if (!shuttingDown && user.hasCosmeticInSlot(CosmeticSlot.BACKPACK)) {
                 user.respawnBackpack();
@@ -368,7 +374,7 @@ public class UserWardrobeManager {
                 player.hideBossBar(bossBar);
             }
 
-            if (!shuttingDown) user.updateCosmetic();
+
         };
         run.run();
     }
